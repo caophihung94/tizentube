@@ -20,10 +20,6 @@
     .map(norm)
     .filter(Boolean);
 
-  if (blockedChannels.length === 0 && blockedKeywords.length === 0) {
-    return;
-  }
-
   const ITEM_KEYS = [
     'tileRenderer',
     'gridVideoRenderer',
@@ -31,11 +27,9 @@
     'compactVideoRenderer',
     'playlistVideoRenderer',
     'endScreenVideoRenderer',
-    'reelItemRenderer',
     'channelRenderer',
     'compactChannelRenderer',
-    'lockupViewModel',
-    'shortsLockupViewModel'
+    'lockupViewModel'
   ];
 
   // Bỏ qua các nhánh dữ liệu nặng không chứa thông tin kênh/tiêu đề
@@ -99,7 +93,79 @@
     return false;
   }
 
-  // Duyệt 1 lượt duy nhất + dừng sớm ngay khi khớp
+  // Nhận diện mọi biến thể của Shorts (kệ ngang, thẻ đơn lẻ, nút sidebar)
+  function isShortEntry(entry) {
+    if (!entry || typeof entry !== 'object') return false;
+    const target =
+      entry.richItemRenderer && entry.richItemRenderer.content
+        ? entry.richItemRenderer.content
+        : entry;
+
+    // 1. Renderer trực tiếp của Shorts (Home, Search, Subscriptions)
+    if (
+      target.shortsLockupViewModel ||
+      target.reelItemRenderer ||
+      target.reelShelfRenderer
+    ) {
+      return true;
+    }
+
+    // 2. Nút Shorts ở menu trái (/youtubei/v1/guide)
+    const guide = target.guideEntryRenderer || target.pivotBarItemRenderer;
+    if (guide) {
+      const browseId = guide.navigationEndpoint?.browseEndpoint?.browseId;
+      const iconType = guide.icon?.iconType;
+      if (
+        browseId === 'FEshorts' ||
+        iconType === 'TAB_SHORTS' ||
+        iconType === 'YOUTUBE_SHORTS_BRAND_24'
+      ) {
+        return true;
+      }
+    }
+
+    // 3. tileRenderer / lockupViewModel mang endpoint Shorts
+    const tile = target.tileRenderer;
+    if (tile) {
+      if (
+        tile.onSelectCommand?.reelWatchEndpoint ||
+        tile.contentType === 'TILE_CONTENT_TYPE_SHORTS' ||
+        (typeof tile.style === 'string' && tile.style.includes('SHORTS'))
+      ) {
+        return true;
+      }
+    }
+
+    const lockup = target.lockupViewModel;
+    if (
+      lockup?.rendererContext?.commandContext?.onTap?.innertubeCommand?.reelWatchEndpoint
+    ) {
+      return true;
+    }
+
+    // 4. Kệ Shorts (shelfRenderer / richSectionRenderer)
+    const shelf =
+      target.shelfRenderer || target.richSectionRenderer?.content?.richShelfRenderer;
+    if (shelf) {
+      const icon =
+        shelf.headerRenderer?.shelfHeaderRenderer?.icon?.iconType ||
+        shelf.icon?.iconType;
+      if (icon === 'YOUTUBE_SHORTS_BRAND_24' || icon === 'TAB_SHORTS') {
+        return true;
+      }
+      if (shelf.endpoint?.browseEndpoint?.browseId === 'FEshorts') {
+        return true;
+      }
+    }
+
+    if (target.richSectionRenderer?.content?.reelShelfRenderer) {
+      return true;
+    }
+
+    return false;
+  }
+
+  // Duyệt 1 lượt duy nhất + dừng sớm ngay khi khớp kênh hoặc từ khóa
   function scanItemSignals(node, depth, isChannelCard) {
     if (!node || typeof node !== 'object' || depth > 8) {
       return false;
@@ -122,18 +188,15 @@
       if (node.shortBylineText && matchChannel(extractText(node.shortBylineText))) return true;
       if (node.ownerText && matchChannel(extractText(node.ownerText))) return true;
 
-      // YouTube TV tileRenderer metadata lines
       if (node.lineItemRenderer && node.lineItemRenderer.text) {
         if (matchChannel(extractText(node.lineItemRenderer.text))) return true;
       }
-      // YouTube TV lockupViewModel mới (metadataParts)
       if (Array.isArray(node.metadataParts)) {
         for (let i = 0; i < node.metadataParts.length; i += 1) {
           const part = node.metadataParts[i];
           if (part && part.text && matchChannel(extractText(part.text))) return true;
         }
       }
-      // channelRenderer / compactChannelRenderer đặt tên kênh trong title
       if (isChannelCard && node.title && matchChannel(extractText(node.title))) {
         return true;
       }
@@ -177,12 +240,16 @@
   }
 
   function isBlockedUnwrapped(unwrapped) {
+    if (blockedChannels.length === 0 && blockedKeywords.length === 0) {
+      return false;
+    }
     const isChannelCard =
       unwrapped.key === 'channelRenderer' || unwrapped.key === 'compactChannelRenderer';
     return scanItemSignals(unwrapped.item, 0, isChannelCard);
   }
 
   function isBlockedItem(entry) {
+    if (isShortEntry(entry)) return true;
     const unwrapped = unwrapVideoItem(entry);
     return unwrapped ? isBlockedUnwrapped(unwrapped) : false;
   }
@@ -215,20 +282,29 @@
   }
 
   function blockDirectPlayback(data) {
+    // 1. Chặn phát video thường (/youtubei/v1/player)
     const vd = data && data.videoDetails;
-    if (!vd || typeof vd !== 'object') return false;
-    if (
-      matchChannel(vd.channelId) ||
-      matchChannel(vd.author) ||
-      matchKeyword(vd.title)
-    ) {
-      delete data.streamingData;
-      data.playabilityStatus = {
-        status: 'ERROR',
-        reason: 'Nội dung này đã bị chặn bởi bộ lọc cá nhân.'
-      };
+    if (vd && typeof vd === 'object') {
+      if (
+        matchChannel(vd.channelId) ||
+        matchChannel(vd.author) ||
+        matchKeyword(vd.title)
+      ) {
+        delete data.streamingData;
+        data.playabilityStatus = {
+          status: 'ERROR',
+          reason: 'Nội dung này đã bị chặn bởi bộ lọc cá nhân.'
+        };
+        return true;
+      }
+    }
+
+    // 2. Chặn luồng phát Shorts (/youtubei/v1/reel/reel_item_watch)
+    if (data && data.overlay && data.overlay.reelPlayerOverlayRenderer) {
+      delete data.playerResponse;
       return true;
     }
+
     return false;
   }
 
@@ -241,15 +317,21 @@
       let write = 0;
       for (let i = 0; i < node.length; i += 1) {
         const current = node[i];
+
+        // Xóa ngay toàn bộ kệ Shorts / thẻ Shorts / nút Shorts
+        if (isShortEntry(current)) {
+          continue;
+        }
+
         const unwrapped = unwrapVideoItem(current);
         if (unwrapped) {
-          // Video hợp lệ -> giữ nguyên và KHÔNG đệ quy vào bên trong nữa
           if (!isBlockedUnwrapped(unwrapped)) {
             node[write] = current;
             write += 1;
           }
           continue;
         }
+
         const filtered = filterTree(current);
         if (!isContainerEmpty(filtered)) {
           node[write] = filtered;
@@ -284,7 +366,6 @@
 
     if (emptiedByFilter) {
       Object.defineProperty(node, EMPTY_PRUNED, { value: true, enumerable: false });
-      // Chỉ xóa continuations trên shelf/grid cục bộ để không phá cuộn vô hạn của trang
       if (
         Array.isArray(node.continuations) &&
         !node.sectionListRenderer &&
@@ -316,13 +397,13 @@
       Object.defineProperty(data, PROCESSED, { value: true, enumerable: false });
       return data;
     }
-    // Guard tầng root: chỉ duyệt cây với các gói tin Innertube chứa danh sách video
     if (
       data.contents ||
       data.continuationContents ||
       data.onResponseReceivedActions ||
       data.onResponseReceivedEndpoints ||
-      data.engagementPanels
+      data.engagementPanels ||
+      data.items
     ) {
       filterTree(data);
       Object.defineProperty(data, PROCESSED, { value: true, enumerable: false });
@@ -331,7 +412,7 @@
   }
 
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { filterTree, isBlockedItem, processPayload };
+    module.exports = { filterTree, isBlockedItem, isShortEntry, processPayload };
   }
 
   if (typeof globalThis === 'undefined' || !globalThis.JSON) {
