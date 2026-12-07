@@ -1,0 +1,97 @@
+name: Patch and Release TizenTube Cobalt APK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - scripts/patch_url.py
+      - .github/workflows/patch-apk.yml
+  schedule:
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+    inputs:
+      url:
+        description: Custom userscript URL (max 66 chars)
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch latest upstream release
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release_json=$(curl -fsSL https://api.github.com/repos/reisxd/TizenTubeCobalt/releases/latest)
+          tag=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])' <<< "$release_json")
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+          if [ "${{ github.event_name }}" = "schedule" ] && gh release view "$tag" >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+          mkdir -p upstream
+          python3 -c '
+          import json, sys, urllib.request
+          assets = json.load(sys.stdin).get("assets", [])
+          for asset in assets:
+              name = asset["name"]
+              if name.endswith(".apk"):
+                  print(f"Downloading {name}...")
+                  urllib.request.urlretrieve(asset["browser_download_url"], f"upstream/{name}")
+          ' <<< "$release_json"
+
+      - name: Prepare signing keystore
+        if: steps.upstream.outputs.skip == 'false'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > release.keystore
+          else
+            keytool -genkeypair -v \
+              -keystore release.keystore \
+              -storepass android \
+              -alias tizentube \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=TizenTube,O=Personal,C=US"
+          fi
+
+      - name: Patch and sign APKs
+        if: steps.upstream.outputs.skip == 'false'
+        env:
+          INPUT_URL: ${{ github.event.inputs.url }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASS || 'android' }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS || 'tizentube' }}
+          KEY_PASS: ${{ secrets.KEY_PASS || 'android' }}
+        run: |
+          target_url="${INPUT_URL:-https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/u.js}"
+          mkdir -p dist
+          for apk in upstream/*.apk; do
+            name=$(basename "$apk")
+            python3 scripts/patch_url.py "$apk" "dist/$name" \
+              --url "$target_url" \
+              --keystore release.keystore \
+              --ks-pass "$KS_PASS" \
+              --key-alias "$KEY_ALIAS" \
+              --key-pass "$KEY_PASS"
+          done
+
+      - name: Publish release
+        if: steps.upstream.outputs.skip == 'false'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.upstream.outputs.tag }}
+          name: TizenTube Cobalt ${{ steps.upstream.outputs.tag }}
+          files: dist/*.apk
