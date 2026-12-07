@@ -1,4 +1,5 @@
 {
-  "channels": [],
-  "keywords": []
+  "_note_for_channels": "Chặn các kênh các dạng như sau: Tên kênh 1, @handle, id kênh",
+  "channels": ["@JayGray", "@jaygrayroblox", "@bqThanhMC"],
+  "keywords": ["JayGrayVN", "JayGray", "bqThanh"]
 }
