@@ -53,9 +53,20 @@ jobs:
         if: steps.upstream.outputs.skip == 'false'
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASS || 'android' }}
         run: |
           if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > release.keystore
+            python3 - <<'PY'
+          import base64, os, pathlib
+          raw = "".join(os.environ["KEYSTORE_BASE64"].split())
+          data = base64.b64decode(raw, validate=True)
+          pathlib.Path("release.keystore").write_bytes(data)
+          print(f"Decoded keystore: {len(data)} bytes, header={data[:4].hex()}")
+          PY
+            if ! keytool -list -keystore release.keystore -storepass "$KS_PASS" >/dev/null 2>&1; then
+              echo "ERROR: KEYSTORE_BASE64 is not a valid keystore or KEYSTORE_PASS is wrong (expected PKCS12 header 3082... or JKS header feedfeed)."
+              exit 1
+            fi
           else
             keytool -genkeypair -v \
               -keystore release.keystore \
@@ -65,7 +76,7 @@ jobs:
               -keyalg RSA \
               -keysize 2048 \
               -validity 10000 \
-              -dname "CN=TizenTube,O=Personal,C=US"
+              -dname "CN=TizenTube,O=Personal,C=VN"
           fi
 
       - name: Patch and sign APKs
