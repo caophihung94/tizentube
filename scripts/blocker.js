@@ -5,11 +5,19 @@
 
   const BLOCKLIST = /*__BLOCKLIST_START__*/{ channels: [], keywords: [] }/*__BLOCKLIST_END__*/;
 
+  const norm = (str) => String(str).normalize('NFC').trim().toLowerCase();
+
   const blockedChannels = (BLOCKLIST.channels || [])
-    .map((entry) => String(entry).trim().toLowerCase())
-    .filter(Boolean);
+    .map(norm)
+    .filter(Boolean)
+    .map((raw) => ({
+      raw,
+      slashHandle: raw.startsWith('@') ? '/' + raw : null,
+      isId: /^uc[a-z0-9_-]{20,}$/.test(raw)
+    }));
+
   const blockedKeywords = (BLOCKLIST.keywords || [])
-    .map((entry) => String(entry).trim().toLowerCase())
+    .map(norm)
     .filter(Boolean);
 
   if (blockedChannels.length === 0 && blockedKeywords.length === 0) {
@@ -23,153 +31,204 @@
     'compactVideoRenderer',
     'playlistVideoRenderer',
     'endScreenVideoRenderer',
+    'reelItemRenderer',
+    'channelRenderer',
+    'compactChannelRenderer',
     'lockupViewModel',
     'shortsLockupViewModel'
   ];
 
-  function collectText(node, output) {
-    if (!node || typeof node !== 'object') {
-      return;
-    }
-    if (typeof node.simpleText === 'string') {
-      output.push(node.simpleText);
-    }
-    if (typeof node.content === 'string') {
-      output.push(node.content);
-    }
+  // Bỏ qua các nhánh dữ liệu nặng không chứa thông tin kênh/tiêu đề
+  const SKIP_KEYS = new Set([
+    'thumbnail',
+    'thumbnails',
+    'thumbnailOverlays',
+    'trackingParams',
+    'loggingDirectives',
+    'menu',
+    'badges',
+    'watchEndpoint',
+    'accessibility',
+    'richThumbnail',
+    'channelThumbnailSupportedRenderers'
+  ]);
+
+  const EMPTY_PRUNED = Symbol('emptyPruned');
+  const PROCESSED = Symbol('ttBlockerProcessed');
+
+  function extractText(node) {
+    if (!node) return '';
+    if (typeof node === 'string') return node;
+    if (typeof node.simpleText === 'string') return node.simpleText;
+    if (typeof node.content === 'string') return node.content;
     if (Array.isArray(node.runs)) {
-      const joined = node.runs.map((run) => (run && run.text ? run.text : '')).join('');
-      if (joined) {
-        output.push(joined);
+      let out = '';
+      for (let i = 0; i < node.runs.length; i += 1) {
+        const run = node.runs[i];
+        if (run && typeof run.text === 'string') out += run.text;
       }
+      return out;
     }
+    return '';
   }
 
-  function collectChannelSignals(node, output, depth) {
+  function matchChannel(text) {
+    if (!text || blockedChannels.length === 0) return false;
+    const lower = norm(text);
+    if (!lower) return false;
+    for (let i = 0; i < blockedChannels.length; i += 1) {
+      const b = blockedChannels[i];
+      if (b.isId) {
+        if (lower === b.raw || lower === '/channel/' + b.raw) return true;
+      } else if (b.slashHandle) {
+        if (lower === b.raw || lower === b.slashHandle || lower.includes(b.raw)) return true;
+      } else if (lower.includes(b.raw)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function matchKeyword(text) {
+    if (!text || blockedKeywords.length === 0) return false;
+    const lower = norm(text);
+    if (!lower) return false;
+    for (let i = 0; i < blockedKeywords.length; i += 1) {
+      if (lower.includes(blockedKeywords[i])) return true;
+    }
+    return false;
+  }
+
+  // Duyệt 1 lượt duy nhất + dừng sớm ngay khi khớp
+  function scanItemSignals(node, depth, isChannelCard) {
     if (!node || typeof node !== 'object' || depth > 8) {
-      return;
+      return false;
     }
     if (Array.isArray(node)) {
-      for (let idx = 0; idx < node.length; idx += 1) {
-        collectChannelSignals(node[idx], output, depth + 1);
+      for (let i = 0; i < node.length; i += 1) {
+        if (scanItemSignals(node[i], depth + 1, false)) return true;
       }
-      return;
+      return false;
     }
-    if (typeof node.browseId === 'string' && node.browseId.startsWith('UC')) {
-      output.push(node.browseId);
-    }
-    if (typeof node.canonicalBaseUrl === 'string' && node.canonicalBaseUrl) {
-      output.push(node.canonicalBaseUrl);
-    }
-    if (node.longBylineText) {
-      collectText(node.longBylineText, output);
-    }
-    if (node.shortBylineText) {
-      collectText(node.shortBylineText, output);
-    }
-    if (node.ownerText) {
-      collectText(node.ownerText, output);
-    }
-    if (node.tileMetadataRenderer && Array.isArray(node.tileMetadataRenderer.lines)) {
-      const lines = node.tileMetadataRenderer.lines;
-      for (let idx = 0; idx < lines.length; idx += 1) {
-        collectChannelSignals(lines[idx], output, depth + 1);
+
+    if (blockedChannels.length > 0) {
+      if (typeof node.browseId === 'string' && node.browseId.startsWith('UC')) {
+        if (matchChannel(node.browseId)) return true;
       }
-    }
-    if (node.lineRenderer && Array.isArray(node.lineRenderer.items)) {
-      const items = node.lineRenderer.items;
-      for (let idx = 0; idx < items.length; idx += 1) {
-        const lineItem = items[idx] && items[idx].lineItemRenderer;
-        if (lineItem && lineItem.text) {
-          collectText(lineItem.text, output);
+      if (typeof node.canonicalBaseUrl === 'string' && node.canonicalBaseUrl) {
+        if (matchChannel(node.canonicalBaseUrl)) return true;
+      }
+      if (node.longBylineText && matchChannel(extractText(node.longBylineText))) return true;
+      if (node.shortBylineText && matchChannel(extractText(node.shortBylineText))) return true;
+      if (node.ownerText && matchChannel(extractText(node.ownerText))) return true;
+
+      // YouTube TV tileRenderer metadata lines
+      if (node.lineItemRenderer && node.lineItemRenderer.text) {
+        if (matchChannel(extractText(node.lineItemRenderer.text))) return true;
+      }
+      // YouTube TV lockupViewModel mới (metadataParts)
+      if (Array.isArray(node.metadataParts)) {
+        for (let i = 0; i < node.metadataParts.length; i += 1) {
+          const part = node.metadataParts[i];
+          if (part && part.text && matchChannel(extractText(part.text))) return true;
         }
       }
-    }
-    const keys = Object.keys(node);
-    for (let idx = 0; idx < keys.length; idx += 1) {
-      const key = keys[idx];
-      if (key === 'title' || key === 'headline' || key === 'accessibility') {
-        continue;
+      // channelRenderer / compactChannelRenderer đặt tên kênh trong title
+      if (isChannelCard && node.title && matchChannel(extractText(node.title))) {
+        return true;
       }
-      collectChannelSignals(node[key], output, depth + 1);
     }
-  }
 
-  function collectTitleSignals(node, output, depth) {
-    if (!node || typeof node !== 'object' || depth > 8) {
-      return;
+    if (blockedKeywords.length > 0) {
+      if (node.title && matchKeyword(extractText(node.title))) return true;
+      if (node.headline && matchKeyword(extractText(node.headline))) return true;
+      if (node.primaryText && matchKeyword(extractText(node.primaryText))) return true;
     }
-    if (Array.isArray(node)) {
-      for (let idx = 0; idx < node.length; idx += 1) {
-        collectTitleSignals(node[idx], output, depth + 1);
-      }
-      return;
-    }
-    if (node.title) {
-      collectText(node.title, output);
-    }
-    if (node.headline) {
-      collectText(node.headline, output);
-    }
-    if (typeof node.label === 'string') {
-      output.push(node.label);
-    }
+
     const keys = Object.keys(node);
-    for (let idx = 0; idx < keys.length; idx += 1) {
-      collectTitleSignals(node[keys[idx]], output, depth + 1);
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i];
+      if (SKIP_KEYS.has(key)) continue;
+      const val = node[key];
+      if (val && typeof val === 'object') {
+        if (scanItemSignals(val, depth + 1, false)) return true;
+      }
     }
+    return false;
   }
 
   function unwrapVideoItem(entry) {
     if (!entry || typeof entry !== 'object') {
       return null;
     }
-    const target = entry.richItemRenderer && entry.richItemRenderer.content
-      ? entry.richItemRenderer.content
-      : entry;
-    for (let idx = 0; idx < ITEM_KEYS.length; idx += 1) {
-      const key = ITEM_KEYS[idx];
-      if (target[key] && typeof target[key] === 'object') {
-        return target[key];
+    const target =
+      entry.richItemRenderer && entry.richItemRenderer.content
+        ? entry.richItemRenderer.content
+        : entry;
+
+    for (let i = 0; i < ITEM_KEYS.length; i += 1) {
+      const key = ITEM_KEYS[i];
+      const val = target[key];
+      if (val && typeof val === 'object') {
+        return { key, item: val };
       }
     }
     return null;
   }
 
+  function isBlockedUnwrapped(unwrapped) {
+    const isChannelCard =
+      unwrapped.key === 'channelRenderer' || unwrapped.key === 'compactChannelRenderer';
+    return scanItemSignals(unwrapped.item, 0, isChannelCard);
+  }
+
   function isBlockedItem(entry) {
-    const item = unwrapVideoItem(entry);
-    if (!item) {
-      return false;
-    }
+    const unwrapped = unwrapVideoItem(entry);
+    return unwrapped ? isBlockedUnwrapped(unwrapped) : false;
+  }
 
-    if (blockedChannels.length > 0) {
-      const channelSignals = [];
-      collectChannelSignals(item, channelSignals, 0);
-      for (let sigIdx = 0; sigIdx < channelSignals.length; sigIdx += 1) {
-        const lower = channelSignals[sigIdx].toLowerCase();
-        for (let chanIdx = 0; chanIdx < blockedChannels.length; chanIdx += 1) {
-          const blocked = blockedChannels[chanIdx];
-          const normalized = blocked.startsWith('@') ? '/' + blocked : blocked;
-          if (lower === blocked || lower === normalized || lower.includes(blocked)) {
-            return true;
-          }
-        }
+  function isContainerEmpty(entry) {
+    if (!entry || typeof entry !== 'object') return false;
+    if (entry.shelfRenderer && entry.shelfRenderer.content) {
+      const c = entry.shelfRenderer.content;
+      if (
+        (c.horizontalListRenderer && c.horizontalListRenderer[EMPTY_PRUNED]) ||
+        (c.gridRenderer && c.gridRenderer[EMPTY_PRUNED])
+      ) {
+        return true;
       }
     }
-
-    if (blockedKeywords.length > 0) {
-      const titleSignals = [];
-      collectTitleSignals(item, titleSignals, 0);
-      for (let sigIdx = 0; sigIdx < titleSignals.length; sigIdx += 1) {
-        const lower = titleSignals[sigIdx].toLowerCase();
-        for (let kwIdx = 0; kwIdx < blockedKeywords.length; kwIdx += 1) {
-          if (lower.includes(blockedKeywords[kwIdx])) {
-            return true;
-          }
-        }
+    if (entry.reelShelfRenderer && entry.reelShelfRenderer[EMPTY_PRUNED]) return true;
+    if (entry.richSectionRenderer && entry.richSectionRenderer.content) {
+      const rc = entry.richSectionRenderer.content;
+      if (
+        (rc.richShelfRenderer && rc.richShelfRenderer[EMPTY_PRUNED]) ||
+        (rc.reelShelfRenderer && rc.reelShelfRenderer[EMPTY_PRUNED])
+      ) {
+        return true;
       }
     }
+    if (entry.itemSectionRenderer && entry.itemSectionRenderer[EMPTY_PRUNED]) {
+      return true;
+    }
+    return false;
+  }
 
+  function blockDirectPlayback(data) {
+    const vd = data && data.videoDetails;
+    if (!vd || typeof vd !== 'object') return false;
+    if (
+      matchChannel(vd.channelId) ||
+      matchChannel(vd.author) ||
+      matchKeyword(vd.title)
+    ) {
+      delete data.streamingData;
+      data.playabilityStatus = {
+        status: 'ERROR',
+        reason: 'Nội dung này đã bị chặn bởi bộ lọc cá nhân.'
+      };
+      return true;
+    }
     return false;
   }
 
@@ -177,26 +236,102 @@
     if (!node || typeof node !== 'object') {
       return node;
     }
+
     if (Array.isArray(node)) {
-      const kept = [];
-      for (let idx = 0; idx < node.length; idx += 1) {
-        const current = node[idx];
-        if (!isBlockedItem(current)) {
-          kept.push(filterTree(current));
+      let write = 0;
+      for (let i = 0; i < node.length; i += 1) {
+        const current = node[i];
+        const unwrapped = unwrapVideoItem(current);
+        if (unwrapped) {
+          // Video hợp lệ -> giữ nguyên và KHÔNG đệ quy vào bên trong nữa
+          if (!isBlockedUnwrapped(unwrapped)) {
+            node[write] = current;
+            write += 1;
+          }
+          continue;
+        }
+        const filtered = filterTree(current);
+        if (!isContainerEmpty(filtered)) {
+          node[write] = filtered;
+          write += 1;
         }
       }
-      return kept;
+      node.length = write;
+      return node;
     }
+
+    let emptiedByFilter = false;
     const keys = Object.keys(node);
-    for (let idx = 0; idx < keys.length; idx += 1) {
-      const key = keys[idx];
-      node[key] = filterTree(node[key]);
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i];
+      if (SKIP_KEYS.has(key)) continue;
+      const prev = node[key];
+      if (!prev || typeof prev !== 'object') continue;
+
+      const wasNonEmptyArray = Array.isArray(prev) && prev.length > 0;
+      const next = filterTree(prev);
+      node[key] = next;
+
+      if (
+        wasNonEmptyArray &&
+        Array.isArray(next) &&
+        next.length === 0 &&
+        (key === 'items' || key === 'contents')
+      ) {
+        emptiedByFilter = true;
+      }
     }
+
+    if (emptiedByFilter) {
+      Object.defineProperty(node, EMPTY_PRUNED, { value: true, enumerable: false });
+      // Chỉ xóa continuations trên shelf/grid cục bộ để không phá cuộn vô hạn của trang
+      if (
+        Array.isArray(node.continuations) &&
+        !node.sectionListRenderer &&
+        !(node.contents && node.contents.sectionListRenderer) &&
+        typeof node.estimatedResults !== 'string'
+      ) {
+        node.continuations = [];
+      }
+    }
+
+    if (
+      typeof node.estimatedResults === 'string' &&
+      ((node.sectionListRenderer && node.sectionListRenderer[EMPTY_PRUNED]) ||
+        (node.contents &&
+          node.contents.sectionListRenderer &&
+          node.contents.sectionListRenderer[EMPTY_PRUNED]))
+    ) {
+      node.estimatedResults = '0';
+    }
+
     return node;
   }
 
+  function processPayload(data) {
+    if (!data || typeof data !== 'object' || data[PROCESSED]) {
+      return data;
+    }
+    if (blockDirectPlayback(data)) {
+      Object.defineProperty(data, PROCESSED, { value: true, enumerable: false });
+      return data;
+    }
+    // Guard tầng root: chỉ duyệt cây với các gói tin Innertube chứa danh sách video
+    if (
+      data.contents ||
+      data.continuationContents ||
+      data.onResponseReceivedActions ||
+      data.onResponseReceivedEndpoints ||
+      data.engagementPanels
+    ) {
+      filterTree(data);
+      Object.defineProperty(data, PROCESSED, { value: true, enumerable: false });
+    }
+    return data;
+  }
+
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { filterTree, isBlockedItem };
+    module.exports = { filterTree, isBlockedItem, processPayload };
   }
 
   if (typeof globalThis === 'undefined' || !globalThis.JSON) {
@@ -206,22 +341,21 @@
   globalThis.__ttBlockerInstalled = true;
 
   const originalParse = globalThis.JSON.parse;
-  const wrappedParse = function () {
+  globalThis.JSON.parse = function () {
     const parsed = originalParse.apply(this, arguments);
     try {
-      return filterTree(parsed);
+      return processPayload(parsed);
     } catch (_err) {
       return parsed;
     }
   };
-  globalThis.JSON.parse = wrappedParse;
 
   if (typeof Response !== 'undefined' && Response.prototype && Response.prototype.json) {
     const originalResponseJson = Response.prototype.json;
     Response.prototype.json = function () {
       return originalResponseJson.apply(this, arguments).then((data) => {
         try {
-          return filterTree(data);
+          return processPayload(data);
         } catch (_err) {
           return data;
         }
