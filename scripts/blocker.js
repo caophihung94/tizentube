@@ -5,20 +5,129 @@
 
   const BLOCKLIST = /*__BLOCKLIST_START__*/{ channels: [], keywords: [] }/*__BLOCKLIST_END__*/;
 
-  const norm = (str) => String(str).normalize('NFC').trim().toLowerCase();
+  // Từ đơn có độ dài từ mức này trở xuống sẽ tự động áp dụng ranh giới từ (\b)
+  const SHORT_WORD_MAX_LEN = 4;
 
-  const blockedChannels = (BLOCKLIST.channels || [])
-    .map(norm)
-    .filter(Boolean)
-    .map((raw) => ({
-      raw,
-      slashHandle: raw.startsWith('@') ? '/' + raw : null,
-      isId: /^uc[a-z0-9_-]{20,}$/.test(raw)
-    }));
+  const NON_ASCII = /[^\x00-\x7F]/;
+  const COMBINING_MARKS = /[\u0300-\u036f]/;
+  const CHANNEL_ID_RE = /^uc[a-z0-9_-]{20,}$/;
+  const REGEX_ESCAPE_RE = /[.*+?^${}()|[\]\\]/g;
+  const WORD_START_RE = /^[a-z0-9]/;
+  const WORD_END_RE = /[a-z0-9]$/;
 
-  const blockedKeywords = (BLOCKLIST.keywords || [])
-    .map(norm)
-    .filter(Boolean);
+  // Bảng ánh xạ bỏ dấu tiếng Việt (68 ký tự), khởi tạo 1 lần duy nhất
+  const VI_MAP = Object.create(null);
+  const VI_GROUPS = [
+    ['a', 'àáảãạăằắẳẵặâầấẩẫậ'],
+    ['e', 'èéẻẽẹêềếểễệ'],
+    ['i', 'ìíỉĩị'],
+    ['o', 'òóỏõọôồốổỗộơờớởỡợ'],
+    ['u', 'ùúủũụưừứửữự'],
+    ['y', 'ỳýỷỹỵ'],
+    ['d', 'đð']
+  ];
+  for (let g = 0; g < VI_GROUPS.length; g += 1) {
+    const base = VI_GROUPS[g][0];
+    const chars = VI_GROUPS[g][1];
+    for (let c = 0; c < chars.length; c += 1) {
+      VI_MAP[chars[c]] = base;
+    }
+  }
+
+  // Chuẩn hóa chữ thường + bỏ dấu tiếng Việt tốc độ cao
+  function foldVi(str) {
+    let s = String(str).trim().toLowerCase();
+    if (!s || !NON_ASCII.test(s)) return s;
+    if (COMBINING_MARKS.test(s)) s = s.normalize('NFC');
+
+    let out = '';
+    let last = 0;
+    for (let i = 0; i < s.length; i += 1) {
+      if (s.charCodeAt(i) > 127) {
+        const mapped = VI_MAP[s[i]];
+        if (mapped !== undefined) {
+          if (i > last) out += s.slice(last, i);
+          out += mapped;
+          last = i + 1;
+        }
+      }
+    }
+    if (last === 0) return s;
+    return last < s.length ? out + s.slice(last) : out;
+  }
+
+  const escapeRegex = (str) => str.replace(REGEX_ESCAPE_RE, '\\$&');
+
+  // Biên dịch 1 RegExp duy nhất, tự động gắn \b thông minh cho từ khóa ngắn
+  function compileMatchRegex(termSet, shortMaxLen) {
+    if (termSet.size === 0) return null;
+
+    const both = [];
+    const left = [];
+    const right = [];
+    const plain = [];
+
+    termSet.forEach((term) => {
+      const escaped = escapeRegex(term);
+      const isShortSingleWord = term.length <= shortMaxLen && !term.includes(' ');
+      if (!isShortSingleWord) {
+        plain.push(escaped);
+        return;
+      }
+
+      const hasStart = WORD_START_RE.test(term);
+      const hasEnd = WORD_END_RE.test(term);
+      if (hasStart && hasEnd) {
+        both.push(escaped);
+      } else if (hasStart) {
+        left.push(escaped);
+      } else if (hasEnd) {
+        right.push(escaped);
+      } else {
+        plain.push(escaped);
+      }
+    });
+
+    const parts = [];
+    if (both.length > 0) parts.push('\\b(?:' + both.join('|') + ')\\b');
+    if (left.length > 0) parts.push('\\b(?:' + left.join('|') + ')');
+    if (right.length > 0) parts.push('(?:' + right.join('|') + ')\\b');
+    if (plain.length > 0) parts.push('(?:' + plain.join('|') + ')');
+
+    return parts.length > 0 ? new RegExp(parts.join('|')) : null;
+  }
+
+  // Tách riêng Channel ID (O(1)) và tên kênh/handle đã bỏ dấu (lọc trùng)
+  const blockedChannelIds = new Set();
+  const channelTermSet = new Set();
+
+  const rawChannels = BLOCKLIST.channels || [];
+  for (let i = 0; i < rawChannels.length; i += 1) {
+    const cleaned = foldVi(rawChannels[i]);
+    if (!cleaned) continue;
+    if (CHANNEL_ID_RE.test(cleaned)) {
+      blockedChannelIds.add(cleaned);
+    } else if (cleaned.startsWith('/channel/')) {
+      const extracted = cleaned.slice(9);
+      if (CHANNEL_ID_RE.test(extracted)) blockedChannelIds.add(extracted);
+    } else {
+      channelTermSet.add(cleaned);
+    }
+  }
+
+  const keywordTermSet = new Set();
+  const rawKeywords = BLOCKLIST.keywords || [];
+  for (let i = 0; i < rawKeywords.length; i += 1) {
+    const cleaned = foldVi(rawKeywords[i]);
+    if (cleaned) keywordTermSet.add(cleaned);
+  }
+
+  const channelTextRegex = compileMatchRegex(channelTermSet, SHORT_WORD_MAX_LEN);
+  const keywordRegex = compileMatchRegex(keywordTermSet, SHORT_WORD_MAX_LEN);
+
+  const hasChannelFilters = blockedChannelIds.size > 0 || channelTextRegex !== null;
+  const hasKeywordFilters = keywordRegex !== null;
+  const hasAnyFilter = hasChannelFilters || hasKeywordFilters;
 
   const ITEM_KEYS = [
     'tileRenderer',
@@ -32,33 +141,57 @@
     'lockupViewModel'
   ];
 
-  // Bỏ qua các nhánh dữ liệu nặng không chứa thông tin kênh/tiêu đề
   const SKIP_KEYS = new Set([
+    'responseContext',
+    'frameworkUpdates',
+    'topbar',
+    'serviceTrackingParams',
+    'clickTrackingParams',
+    'trackingParams',
+    'loggingDirectives',
+    'commandMetadata',
+    'webCommandMetadata',
     'thumbnail',
     'thumbnails',
     'thumbnailOverlays',
-    'trackingParams',
-    'loggingDirectives',
+    'richThumbnail',
     'menu',
     'badges',
     'watchEndpoint',
     'accessibility',
-    'richThumbnail',
-    'channelThumbnailSupportedRenderers'
+    'channelThumbnailSupportedRenderers',
+    'lengthText',
+    'viewCountText',
+    'shortViewCountText',
+    'publishedTimeText',
+    'sources',
+    'icon',
+    'colorPalette',
+    'playbackTracking',
+    'captions',
+    'storyboards',
+    'microformat',
+    'attestation'
   ]);
 
-  const EMPTY_PRUNED = Symbol('emptyPruned');
-  const PROCESSED = Symbol('ttBlockerProcessed');
+  const emptyPruned = new WeakSet();
+  const processed = new WeakSet();
 
   function extractText(node) {
     if (!node) return '';
     if (typeof node === 'string') return node;
     if (typeof node.simpleText === 'string') return node.simpleText;
     if (typeof node.content === 'string') return node.content;
-    if (Array.isArray(node.runs)) {
+    const runs = node.runs;
+    if (Array.isArray(runs)) {
+      const len = runs.length;
+      if (len === 1) {
+        const first = runs[0];
+        return first && typeof first.text === 'string' ? first.text : '';
+      }
       let out = '';
-      for (let i = 0; i < node.runs.length; i += 1) {
-        const run = node.runs[i];
+      for (let i = 0; i < len; i += 1) {
+        const run = runs[i];
         if (run && typeof run.text === 'string') out += run.text;
       }
       return out;
@@ -66,34 +199,33 @@
     return '';
   }
 
-  function matchChannel(text) {
-    if (!text || blockedChannels.length === 0) return false;
-    const lower = norm(text);
-    if (!lower) return false;
-    for (let i = 0; i < blockedChannels.length; i += 1) {
-      const b = blockedChannels[i];
-      if (b.isId) {
-        if (lower === b.raw || lower === '/channel/' + b.raw) return true;
-      } else if (b.slashHandle) {
-        if (lower === b.raw || lower === b.slashHandle || lower.includes(b.raw)) return true;
-      } else if (lower.includes(b.raw)) {
-        return true;
-      }
+  function matchChannelId(id) {
+    if (!id || blockedChannelIds.size === 0) return false;
+    return blockedChannelIds.has(String(id).trim().toLowerCase());
+  }
+
+  function matchCanonicalUrl(url) {
+    if (!url || !hasChannelFilters) return false;
+    const folded = foldVi(url);
+    if (!folded) return false;
+    if (folded.startsWith('/channel/')) {
+      return blockedChannelIds.size > 0 && blockedChannelIds.has(folded.slice(9));
     }
-    return false;
+    return channelTextRegex !== null && channelTextRegex.test(folded);
+  }
+
+  function matchChannelText(text) {
+    if (!text || channelTextRegex === null) return false;
+    const folded = foldVi(text);
+    return folded ? channelTextRegex.test(folded) : false;
   }
 
   function matchKeyword(text) {
-    if (!text || blockedKeywords.length === 0) return false;
-    const lower = norm(text);
-    if (!lower) return false;
-    for (let i = 0; i < blockedKeywords.length; i += 1) {
-      if (lower.includes(blockedKeywords[i])) return true;
-    }
-    return false;
+    if (!text || keywordRegex === null) return false;
+    const folded = foldVi(text);
+    return folded ? keywordRegex.test(folded) : false;
   }
 
-  // Nhận diện mọi biến thể của Shorts (kệ ngang, thẻ đơn lẻ, nút sidebar)
   function isShortEntry(entry) {
     if (!entry || typeof entry !== 'object') return false;
     const target =
@@ -101,7 +233,6 @@
         ? entry.richItemRenderer.content
         : entry;
 
-    // 1. Renderer trực tiếp của Shorts (Home, Search, Subscriptions)
     if (
       target.shortsLockupViewModel ||
       target.reelItemRenderer ||
@@ -110,7 +241,6 @@
       return true;
     }
 
-    // 2. Nút Shorts ở menu trái (/youtubei/v1/guide)
     const guide = target.guideEntryRenderer || target.pivotBarItemRenderer;
     if (guide) {
       const browseId = guide.navigationEndpoint?.browseEndpoint?.browseId;
@@ -124,7 +254,6 @@
       }
     }
 
-    // 3. tileRenderer / lockupViewModel mang endpoint Shorts
     const tile = target.tileRenderer;
     if (tile) {
       if (
@@ -143,7 +272,6 @@
       return true;
     }
 
-    // 4. Kệ Shorts (shelfRenderer / richSectionRenderer)
     const shelf =
       target.shelfRenderer || target.richSectionRenderer?.content?.richShelfRenderer;
     if (shelf) {
@@ -165,7 +293,6 @@
     return false;
   }
 
-  // Duyệt 1 lượt duy nhất + dừng sớm ngay khi khớp kênh hoặc từ khóa
   function scanItemSignals(node, depth, isChannelCard) {
     if (!node || typeof node !== 'object' || depth > 8) {
       return false;
@@ -177,40 +304,51 @@
       return false;
     }
 
-    if (blockedChannels.length > 0) {
+    if (hasChannelFilters) {
       if (typeof node.browseId === 'string' && node.browseId.startsWith('UC')) {
-        if (matchChannel(node.browseId)) return true;
+        if (matchChannelId(node.browseId)) return true;
       }
       if (typeof node.canonicalBaseUrl === 'string' && node.canonicalBaseUrl) {
-        if (matchChannel(node.canonicalBaseUrl)) return true;
+        if (matchCanonicalUrl(node.canonicalBaseUrl)) return true;
       }
-      if (node.longBylineText && matchChannel(extractText(node.longBylineText))) return true;
-      if (node.shortBylineText && matchChannel(extractText(node.shortBylineText))) return true;
-      if (node.ownerText && matchChannel(extractText(node.ownerText))) return true;
-
-      if (node.lineItemRenderer && node.lineItemRenderer.text) {
-        if (matchChannel(extractText(node.lineItemRenderer.text))) return true;
-      }
-      if (Array.isArray(node.metadataParts)) {
-        for (let i = 0; i < node.metadataParts.length; i += 1) {
-          const part = node.metadataParts[i];
-          if (part && part.text && matchChannel(extractText(part.text))) return true;
+      if (channelTextRegex !== null) {
+        if (node.longBylineText && matchChannelText(extractText(node.longBylineText))) return true;
+        if (node.shortBylineText && matchChannelText(extractText(node.shortBylineText))) return true;
+        if (node.ownerText && matchChannelText(extractText(node.ownerText))) return true;
+        if (node.lineItemRenderer && node.lineItemRenderer.text) {
+          if (matchChannelText(extractText(node.lineItemRenderer.text))) return true;
         }
-      }
-      if (isChannelCard && node.title && matchChannel(extractText(node.title))) {
-        return true;
+        if (Array.isArray(node.metadataParts)) {
+          for (let i = 0; i < node.metadataParts.length; i += 1) {
+            const part = node.metadataParts[i];
+            if (part && part.text && matchChannelText(extractText(part.text))) return true;
+          }
+        }
       }
     }
 
-    if (blockedKeywords.length > 0) {
-      if (node.title && matchKeyword(extractText(node.title))) return true;
+    // Bỏ dấu title đúng 1 lần duy nhất cho cả kiểm tra kênh lẫn từ khóa
+    if (node.title) {
+      const rawTitle = extractText(node.title);
+      if (rawTitle) {
+        const foldedTitle = foldVi(rawTitle);
+        if (foldedTitle) {
+          if (isChannelCard && channelTextRegex !== null && channelTextRegex.test(foldedTitle)) {
+            return true;
+          }
+          if (keywordRegex !== null && keywordRegex.test(foldedTitle)) {
+            return true;
+          }
+        }
+      }
+    }
+
+    if (hasKeywordFilters) {
       if (node.headline && matchKeyword(extractText(node.headline))) return true;
       if (node.primaryText && matchKeyword(extractText(node.primaryText))) return true;
     }
 
-    const keys = Object.keys(node);
-    for (let i = 0; i < keys.length; i += 1) {
-      const key = keys[i];
+    for (const key in node) {
       if (SKIP_KEYS.has(key)) continue;
       const val = node[key];
       if (val && typeof val === 'object') {
@@ -240,9 +378,7 @@
   }
 
   function isBlockedUnwrapped(unwrapped) {
-    if (blockedChannels.length === 0 && blockedKeywords.length === 0) {
-      return false;
-    }
+    if (!hasAnyFilter) return false;
     const isChannelCard =
       unwrapped.key === 'channelRenderer' || unwrapped.key === 'compactChannelRenderer';
     return scanItemSignals(unwrapped.item, 0, isChannelCard);
@@ -259,35 +395,34 @@
     if (entry.shelfRenderer && entry.shelfRenderer.content) {
       const c = entry.shelfRenderer.content;
       if (
-        (c.horizontalListRenderer && c.horizontalListRenderer[EMPTY_PRUNED]) ||
-        (c.gridRenderer && c.gridRenderer[EMPTY_PRUNED])
+        (c.horizontalListRenderer && emptyPruned.has(c.horizontalListRenderer)) ||
+        (c.gridRenderer && emptyPruned.has(c.gridRenderer))
       ) {
         return true;
       }
     }
-    if (entry.reelShelfRenderer && entry.reelShelfRenderer[EMPTY_PRUNED]) return true;
+    if (entry.reelShelfRenderer && emptyPruned.has(entry.reelShelfRenderer)) return true;
     if (entry.richSectionRenderer && entry.richSectionRenderer.content) {
       const rc = entry.richSectionRenderer.content;
       if (
-        (rc.richShelfRenderer && rc.richShelfRenderer[EMPTY_PRUNED]) ||
-        (rc.reelShelfRenderer && rc.reelShelfRenderer[EMPTY_PRUNED])
+        (rc.richShelfRenderer && emptyPruned.has(rc.richShelfRenderer)) ||
+        (rc.reelShelfRenderer && emptyPruned.has(rc.reelShelfRenderer))
       ) {
         return true;
       }
     }
-    if (entry.itemSectionRenderer && entry.itemSectionRenderer[EMPTY_PRUNED]) {
+    if (entry.itemSectionRenderer && emptyPruned.has(entry.itemSectionRenderer)) {
       return true;
     }
     return false;
   }
 
   function blockDirectPlayback(data) {
-    // 1. Chặn phát video thường (/youtubei/v1/player)
     const vd = data && data.videoDetails;
     if (vd && typeof vd === 'object') {
       if (
-        matchChannel(vd.channelId) ||
-        matchChannel(vd.author) ||
+        matchChannelId(vd.channelId) ||
+        matchChannelText(vd.author) ||
         matchKeyword(vd.title)
       ) {
         delete data.streamingData;
@@ -299,7 +434,6 @@
       }
     }
 
-    // 2. Chặn luồng phát Shorts (/youtubei/v1/reel/reel_item_watch)
     if (data && data.overlay && data.overlay.reelPlayerOverlayRenderer) {
       delete data.playerResponse;
       return true;
@@ -318,7 +452,6 @@
       for (let i = 0; i < node.length; i += 1) {
         const current = node[i];
 
-        // Xóa ngay toàn bộ kệ Shorts / thẻ Shorts / nút Shorts
         if (isShortEntry(current)) {
           continue;
         }
@@ -343,9 +476,7 @@
     }
 
     let emptiedByFilter = false;
-    const keys = Object.keys(node);
-    for (let i = 0; i < keys.length; i += 1) {
-      const key = keys[i];
+    for (const key in node) {
       if (SKIP_KEYS.has(key)) continue;
       const prev = node[key];
       if (!prev || typeof prev !== 'object') continue;
@@ -365,7 +496,7 @@
     }
 
     if (emptiedByFilter) {
-      Object.defineProperty(node, EMPTY_PRUNED, { value: true, enumerable: false });
+      emptyPruned.add(node);
       if (
         Array.isArray(node.continuations) &&
         !node.sectionListRenderer &&
@@ -378,10 +509,10 @@
 
     if (
       typeof node.estimatedResults === 'string' &&
-      ((node.sectionListRenderer && node.sectionListRenderer[EMPTY_PRUNED]) ||
+      ((node.sectionListRenderer && emptyPruned.has(node.sectionListRenderer)) ||
         (node.contents &&
           node.contents.sectionListRenderer &&
-          node.contents.sectionListRenderer[EMPTY_PRUNED]))
+          emptyPruned.has(node.contents.sectionListRenderer)))
     ) {
       node.estimatedResults = '0';
     }
@@ -390,11 +521,11 @@
   }
 
   function processPayload(data) {
-    if (!data || typeof data !== 'object' || data[PROCESSED]) {
+    if (!data || typeof data !== 'object' || Array.isArray(data) || processed.has(data)) {
       return data;
     }
     if (blockDirectPlayback(data)) {
-      Object.defineProperty(data, PROCESSED, { value: true, enumerable: false });
+      processed.add(data);
       return data;
     }
     if (
@@ -406,7 +537,7 @@
       data.items
     ) {
       filterTree(data);
-      Object.defineProperty(data, PROCESSED, { value: true, enumerable: false });
+      processed.add(data);
     }
     return data;
   }
@@ -422,8 +553,11 @@
   globalThis.__ttBlockerInstalled = true;
 
   const originalParse = globalThis.JSON.parse;
-  globalThis.JSON.parse = function () {
+  globalThis.JSON.parse = function (text) {
     const parsed = originalParse.apply(this, arguments);
+    if (typeof text === 'string' && text.length < 64) {
+      return parsed;
+    }
     try {
       return processPayload(parsed);
     } catch (_err) {
