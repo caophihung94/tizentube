@@ -9,7 +9,7 @@ on:
       - scripts/build_script.mjs
       - .github/workflows/build-script.yml
   schedule:
-    - cron: '0 3 * * *'
+    - cron: '17 3 * * *' #chạy mỗi ngày lúc 03:17 UTC = 10:17 sáng giờ Việt Nam (UTC+7).
   workflow_dispatch:
 
 permissions:
